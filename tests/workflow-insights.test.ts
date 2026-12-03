@@ -350,7 +350,29 @@ describe('review-findings regressions', () => {
     expect(isExpectedFreeModel('qwen3.6:35b-a3b-bf16')).toBe(true)
     expect(isExpectedFreeModel('llama-3-8b-q4')).toBe(true)
     expect(isExpectedFreeModel('claude-opus-4-8')).toBe(false)
+    expect(isExpectedFreeModel('auto-genius')).toBe(true)
     // 95 local calls + 5 unpriced cloud calls: coverage must be 0, not 0.95.
     expect(computePricingCoverage(5, 5)).toBe(0)
+  })
+
+  it('excludes sidechain-only work from every human workflow signal', () => {
+    const editCall = call({
+      tools: ['Edit'],
+      timestamp: '2026-06-01T10:06:00Z',
+      toolSequence: [[{ tool: 'Edit', file: '/home/u/app/src/a.ts' }]],
+    })
+    const sidechain = session('agent-reviewer', [
+      turn({ userMessage: 'review the change', timestamp: '2026-06-01T10:00:00Z' }),
+      turn({ userMessage: 'you missed the edge case', calls: [editCall], timestamp: '2026-06-01T10:06:00Z' }),
+      turn({ userMessage: 'that is still wrong', timestamp: '2026-06-01T10:07:00Z' }),
+      turn({ userMessage: 'revert that change', timestamp: '2026-06-01T10:08:00Z' }),
+    ], { feature: cat(10, 0) } as SessionSummary['categoryBreakdown'])
+    sidechain.isSidechain = true
+    const projects = [project([sidechain])]
+
+    expect(scanUserCorrections(projects)).toEqual({ corrections: 0, userTurns: 0, correctionRate: null })
+    expect(medianTimeToFirstEditMs(projects)).toBeNull()
+    expect(aggregateFileChurn(projects)).toEqual([])
+    expect(worstOneShotCategory(projects)).toBeNull()
   })
 })

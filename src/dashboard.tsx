@@ -1,19 +1,23 @@
 import { homedir } from 'os'
+import { EventEmitter } from 'node:events'
 
-import React, { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
-import { render, Box, Text, measureElement, useInput, useApp, useWindowSize, type DOMElement } from 'ink'
+import React, { Fragment, useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { render, Box, Text, measureElement, useInput, useApp, useWindowSize, type DOMElement, type Instance, type RenderOptions } from 'ink'
 import { CATEGORY_LABELS, type DateRange, type ProjectSummary, type TaskCategory } from './types.js'
 import { formatCost, formatTokens, markEstimated, carriedCostNote } from './format.js'
 import { aggregateModelEfficiency } from './model-efficiency.js'
-import { parseAllSessions, filterProjectsByDateRange, filterProjectsByName, setInteractiveScanUI } from './parser.js'
+import { parseAllSessions, filterProjectsByDateRange, filterProjectsByName, setInteractiveScanUI, withSinglePassParse, withColdFirstPaintFloor, filesParsedFromSourceCount } from './parser.js'
+import { isColdCacheOnDisk } from './session-cache.js'
 import { findUnpricedModels, isExpectedFreeModel, loadPricing } from './models.js'
 import { aggregateModelTotals } from './model-breakdown.js'
 import { buildDurablePeriod } from './usage-aggregator.js'
 import { getAllProviders } from './providers/index.js'
-import { scanAndDetect, type WasteFinding, type WasteAction, type OptimizeResult } from './optimize.js'
+import { classHeaderLine, classTotals, findingBasis, findingClass, scanAndDetect, type FindingClass, type WasteFinding, type WasteAction, type OptimizeResult } from './optimize.js'
+import { appliedFixGlyph, formatAppliedFix, type AppliedFix } from './act/types.js'
 import { aggregateFileChurn, buildCoachingNotes, computePricingCoverage, medianTimeToFirstEditMs, scanUserCorrections, worstOneShotCategory, type ReworkedFile } from './workflow-insights.js'
 import { estimateContextBudget, type ContextBudget } from './context-budget.js'
 import { dateKey } from './day-aggregator.js'
+import { behavioralCallCount } from './behavioral-weight.js'
 import { CompareView } from './compare.js'
 import { getPlanUsages, type PlanUsage } from './plan-usage.js'
 import { planDisplayName } from './plans.js'
@@ -29,7 +33,140 @@ export type DailyActivityRow = {
 }
 
 export const DAILY_ACTIVITY_PAGE_SIZE = 10
+export const INDEX_PROGRESS_TICK_MS = 1000
 export const INTERACTIVE_RENDER_OPTIONS = { alternateScreen: true } as const
+export const RESIZE_DEBOUNCE_MS = 150
+
+export type TerminalSize = { columns: number; rows: number }
+export type DebouncedResizeStream = NodeJS.WriteStream & {
+  dispose(): void
+  onSettledResize(listener: (size: TerminalSize) => void): () => void
+}
+
+function normalizeTerminalDimension(value: number | undefined, fallback: number): number {
+  return Number.isFinite(value) && value! > 0 ? Math.floor(value!) : fallback
+}
+
+function terminalSizeOf(source: NodeJS.WriteStream): TerminalSize {
+  return {
+    columns: normalizeTerminalDimension(source.columns, 80),
+    rows: normalizeTerminalDimension(source.rows, 24),
+  }
+}
+
+const RESIZE_LISTENER_METHODS = new Set<PropertyKey>([
+  'addListener', 'on', 'once', 'prependListener', 'prependOnceListener', 'off', 'removeListener',
+])
+
+export function createDebouncedResizeStream(source: NodeJS.WriteStream, delayMs: number): DebouncedResizeStream {
+  let resizeTimer: ReturnType<typeof setTimeout> | undefined
+  let disposed = false
+  let { columns, rows } = terminalSizeOf(source)
+  const resizeEvents = new EventEmitter()
+  const settledResizeListeners = new Set<(size: TerminalSize) => void>()
+
+  const resize = () => {
+    if (disposed) return
+    if (resizeTimer) clearTimeout(resizeTimer)
+    resizeTimer = setTimeout(() => {
+      resizeTimer = undefined
+      if (disposed) return
+      const next = terminalSizeOf(source)
+      const changed = next.columns !== columns || next.rows !== rows
+      columns = next.columns
+      rows = next.rows
+      if (!changed) return
+      // Rerender first so the settled view owns the first paint at the new
+      // size; then notify Ink/useWindowSize. Writes are never intercepted, so
+      // a mid-burst state update still reaches the terminal even when net
+      // size is unchanged.
+      for (const listener of [...settledResizeListeners]) listener(next)
+      resizeEvents.emit('resize')
+    }, delayMs)
+  }
+  source.on('resize', resize)
+
+  const dispose = () => {
+    if (disposed) return
+    disposed = true
+    source.off('resize', resize)
+    if (resizeTimer) clearTimeout(resizeTimer)
+    resizeTimer = undefined
+    resizeEvents.removeAllListeners()
+    settledResizeListeners.clear()
+  }
+
+  const stream = new Proxy(source as DebouncedResizeStream, {
+    get(target, property) {
+      if (property === 'dispose') return dispose
+      if (property === 'onSettledResize') {
+        return (listener: (size: TerminalSize) => void) => {
+          if (disposed) return () => {}
+          settledResizeListeners.add(listener)
+          return () => settledResizeListeners.delete(listener)
+        }
+      }
+      if (property === 'columns') return columns
+      if (property === 'rows') return rows
+      if (RESIZE_LISTENER_METHODS.has(property)) {
+        return (event: string | symbol, ...args: unknown[]) => {
+          if (event === 'resize') {
+            if (!disposed) {
+              Reflect.apply(Reflect.get(resizeEvents, property) as (...args: unknown[]) => unknown, resizeEvents, [event, ...args])
+            }
+            return stream
+          }
+          Reflect.apply(Reflect.get(target, property, target) as (...args: unknown[]) => unknown, target, [event, ...args])
+          return stream
+        }
+      }
+      const value = Reflect.get(target, property, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  return stream
+}
+
+function DisposeOnUnmount({ dispose, children }: { dispose: () => void; children: React.ReactNode }) {
+  useLayoutEffect(() => dispose, [dispose])
+  return children
+}
+
+export type DebouncedInteractiveInstance = Instance & {
+  dispose(): void
+  stdout: DebouncedResizeStream
+}
+
+export function renderDebouncedInteractive(
+  source: NodeJS.WriteStream,
+  view: (size: TerminalSize) => React.ReactElement,
+  options: Omit<RenderOptions, 'stdout'> = INTERACTIVE_RENDER_OPTIONS,
+): DebouncedInteractiveInstance {
+  const stdout = createDebouncedResizeStream(source, RESIZE_DEBOUNCE_MS)
+  let size = { columns: stdout.columns, rows: stdout.rows }
+  let unsubscribe = () => {}
+  let disposed = false
+  const dispose = () => {
+    if (disposed) return
+    disposed = true
+    unsubscribe()
+    stdout.dispose()
+  }
+  const dashboard = () => <DisposeOnUnmount dispose={dispose}>{view(size)}</DisposeOnUnmount>
+  let app: Instance
+  try {
+    app = render(dashboard(), { ...options, stdout })
+  } catch (error) {
+    dispose()
+    throw error
+  }
+  unsubscribe = stdout.onSettledResize(nextSize => {
+    if (disposed) return
+    size = nextSize
+    app.rerender(dashboard())
+  })
+  return Object.assign(app, { dispose, stdout })
+}
 
 export function getDailyActivityPageSize(columnCount: 1 | 2 | 3, projectRows: number, activityRows: number, dayMode = false): number {
   if (dayMode) return 1
@@ -172,6 +309,10 @@ export type DurableOverview = {
   carriedCostUSD: number
 }
 
+function getDurableRange(period: Period, customRange: DateRange | null | undefined, day: string | null): DateRange {
+  return day ? getDayRange(day) : customRange ?? getPeriodRange(period)
+}
+
 async function computeDurableOverview(
   period: Period,
   provider: string,
@@ -180,7 +321,7 @@ async function computeDurableOverview(
   customRange: DateRange | null | undefined,
   day: string | null,
 ): Promise<DurableOverview> {
-  const range = day ? getDayRange(day) : customRange ?? getPeriodRange(period)
+  const range = getDurableRange(period, customRange, day)
   const { data, carriedCostUSD } = await buildDurablePeriod(
     { range, label: PERIOD_LABELS[period] },
     { provider, project: projectFilter ?? [], exclude: excludeFilter ?? [] },
@@ -343,14 +484,36 @@ function planColor(planUsage: PlanUsage): string {
       : '#5BF58C'
 }
 
-function planStatusText(planUsage: PlanUsage): string {
+// Headline and status share one line's worth of terminal each, both truncated
+// end-first, so the headline stays short enough to keep the percentage visible
+// at 80 columns and the status leads with the disclaimer, not the arithmetic.
+export function planBudgetHeadline(planUsage: PlanUsage): string {
+  if (planUsage.plan.provider === 'copilot') {
+    const spent = planUsage.spentCredits ?? 0
+    const budget = planUsage.budgetCredits ?? planUsage.plan.monthlyCredits ?? 0
+    return `${planLabel(planUsage)}: ${formatCredits(spent)} / ${formatCredits(budget)} AI Credits`
+  }
+  return `${planLabel(planUsage)}: ${formatCost(planUsage.spentApiEquivalentUsd)} API-equivalent / ${formatCost(planUsage.budgetUsd)} budget`
+}
+
+function formatCredits(n: number): string {
+  if (Number.isInteger(n)) return String(n)
+  const rounded = Math.round(n * 1e6) / 1e6
+  return String(rounded)
+}
+
+export function planStatusText(planUsage: PlanUsage): string {
+  // The period is anniversary-based (plan.resetDay, 1-28, settable per plan via
+  // `codeburn plan set --reset-day`), so this is a monthly budget window, not a
+  // calendar month. The headline already says "budget"; do not repeat it here.
+  const detail = `Not a live provider window. Projected: ${formatCost(planUsage.projectedMonthUsd)}. Next budget reset in ${planUsage.daysUntilReset} days.`
   if (planUsage.status === 'under') {
-    return `Well within plan. Projected month: ${formatCost(planUsage.projectedMonthUsd)} (reset in ${planUsage.daysUntilReset} days).`
+    return `Well within budget. ${detail}`
   }
   if (planUsage.status === 'near') {
-    return `Approaching plan limit. Projected month: ${formatCost(planUsage.projectedMonthUsd)} (reset in ${planUsage.daysUntilReset} days).`
+    return `Approaching budget. ${detail}`
   }
-  return `${(planUsage.spentApiEquivalentUsd / Math.max(planUsage.budgetUsd, 1)).toFixed(1)}x your subscription value. Projected month: ${formatCost(planUsage.projectedMonthUsd)} (reset in ${planUsage.daysUntilReset} days).`
+  return `${(planUsage.spentApiEquivalentUsd / Math.max(planUsage.budgetUsd, 1)).toFixed(1)}x the sticker price. ${detail}`
 }
 
 function Overview({ projects, label, width, planUsages, durable }: { projects: ProjectSummary[]; label: string; width: number; planUsages?: PlanUsage[]; durable?: DurableOverview }) {
@@ -406,7 +569,7 @@ function Overview({ projects, label, width, planUsages, durable }: { projects: P
             return (
               <React.Fragment key={planUsage.plan.provider}>
                 <Text wrap="truncate-end">
-                  <Text color={color}>{planLabel(planUsage)}: {formatCost(planUsage.spentApiEquivalentUsd)} API-equivalent vs {formatCost(planUsage.budgetUsd)} plan</Text>
+                  <Text color={color}>{planBudgetHeadline(planUsage)}</Text>
                   <Text>  </Text>
                   <Text color={color}>{renderPlanBar(planUsage.percentUsed, PLAN_BAR_WIDTH)}</Text>
                   <Text> </Text>
@@ -431,7 +594,7 @@ export function getDailyActivityRows(projects: ProjectSummary[]): DailyActivityR
         if (!turn.timestamp) continue
         const day = dateKey(turn.timestamp)
         dailyCosts[day] = (dailyCosts[day] ?? 0) + turn.assistantCalls.reduce((s, c) => s + c.costUSD, 0)
-        dailyCalls[day] = (dailyCalls[day] ?? 0) + turn.assistantCalls.length
+        dailyCalls[day] = (dailyCalls[day] ?? 0) + behavioralCallCount(turn.assistantCalls)
       }
     }
   }
@@ -601,6 +764,11 @@ function ModelBreakdown({ projects, pw, bw }: { projects: ProjectSummary[]; pw: 
   const anyEstimated = Object.values(modelTotals).some(d => d.estimatedCostUSD > 0)
   const sorted = Object.entries(modelTotals).sort(([, a], [, b]) => b.costUSD - a.costUSD)
   const costLabels = sorted.map(([, data]) => markEstimated(formatCost(data.costUSD), data.estimatedCostUSD > 0))
+  // #1088: this column has zero width slack left at the standard 3-column
+  // breakpoint (verified: widening the header even one character clips
+  // 'cache'/'1-shot' and drops the value column entirely), so the header stays
+  // "Tok/s" -- the legend below carries the "Effective Tok/s" framing and the
+  // caveat that it is not a vendor decode-speed figure.
   const headers = ['cost', 'cache', 'calls', '1-shot', 'Tok/s']
   const values = sorted.map(([model, data], index) => {
     const totalInput = data.freshInput + data.cacheRead + data.cacheWrite
@@ -652,14 +820,16 @@ function ModelBreakdown({ projects, pw, bw }: { projects: ProjectSummary[]; pw: 
         )
       })}
       {unpriced.length > 0 && (
-        <Text color="yellow" wrap="truncate-end">
-          {`! ${unpriced.length} model${unpriced.length === 1 ? '' : 's'} unpriced at $0, fix: codeburn model-alias (${unpriced.slice(0, 2).map(u => u.model).join(', ')}${unpriced.length > 2 ? ', ...' : ''})`}
+        <Text color="yellow" wrap={pw <= 44 ? 'wrap' : 'truncate-end'}>
+          {pw <= 44
+            ? `! ${unpriced.length}: codeburn models --unpriced`
+            : `! ${unpriced.length} unpriced: codeburn models --unpriced`}
         </Text>
       )}
       {anyEstimated && (
         <Text dimColor wrap="truncate-end">~ estimated cost (priced from estimated tokens)</Text>
       )}
-      <Text dimColor wrap="truncate-end">~ Tok/s: generated tokens / active time; tool wait excluded</Text>
+      <Text dimColor wrap="truncate-end">~ Effective Tok/s: generated tokens ÷ time the agent spent waiting on the model, tool execution excluded. Includes prefill, request assembly and reasoning. Not comparable to vendor decode-speed figures.</Text>
     </Panel>
   )
 }
@@ -1046,6 +1216,8 @@ function actionDestinationHeader(action: WasteAction): string {
           return '── Ask Claude in the current session '.padEnd(64, '─')
         case 'shell-config':
           return '── Add to your shell config '.padEnd(64, '─')
+        case 'manual':
+          return '── Manual action '.padEnd(64, '─')
         default:
           return '── Suggested action '.padEnd(64, '─')
       }
@@ -1079,7 +1251,7 @@ function FindingPanel({ index, finding, costRate, width }: { index: number; find
         {trendBadge && <Text color="#5BF5A0">{trendBadge}</Text>}
       </Text>
       <Text dimColor wrap="wrap">{finding.explanation}</Text>
-      <Text color={GOLD}>Savings: ~{formatTokens(finding.tokensSaved)} tokens (~{formatCost(costSaved)})</Text>
+      <Text color={GOLD}>Savings: ~{formatTokens(finding.tokensSaved)} tokens (~{formatCost(costSaved)})<Text dimColor>  {findingBasis(finding)}</Text></Text>
       <Text> </Text>
       <FindingAction action={finding.fix} />
     </Box>
@@ -1094,7 +1266,14 @@ const GRADE_COLORS: Record<string, string> = { A: '#5BF5A0', B: '#5BF5A0', C: GO
 // off the alt-buffer top and the user couldn't see the StatusBar at all.
 const FINDINGS_WINDOW_SIZE = 3
 
-function OptimizeView({ findings, costRate, projects, label, width, healthScore, healthGrade, cursor }: { findings: WasteFinding[]; costRate: number; projects: ProjectSummary[]; label: string; width: number; healthScore: number; healthGrade: string; cursor: number }) {
+const APPLIED_FIX_COLORS: Record<AppliedFix['verdict'], string> = {
+  worked: '#5BF5A0',
+  partial: GOLD,
+  'no-effect': '#F55B5B',
+  pending: DIM,
+}
+
+function OptimizeView({ findings, costRate, projects, label, width, healthScore, healthGrade, cursor, appliedFixes = [] }: { findings: WasteFinding[]; costRate: number; projects: ProjectSummary[]; label: string; width: number; healthScore: number; healthGrade: string; cursor: number; appliedFixes?: AppliedFix[] }) {
   const periodCost = projects.reduce((s, p) => s + p.totalCostUSD, 0)
   const totalTokens = findings.reduce((s, f) => s + f.tokensSaved, 0)
   const totalCost = totalTokens * costRate
@@ -1105,6 +1284,7 @@ function OptimizeView({ findings, costRate, projects, label, width, healthScore,
   const start = total === 0 ? 0 : Math.min(cursor, Math.max(0, total - FINDINGS_WINDOW_SIZE))
   const end = Math.min(start + FINDINGS_WINDOW_SIZE, total)
   const visible = findings.slice(start, end)
+  const totals = classTotals(findings, costRate)
   return (
     <Box flexDirection="column" width={width}>
       <Box flexDirection="column" borderStyle="round" borderColor={ORANGE} paddingX={1} width={width}>
@@ -1119,8 +1299,28 @@ function OptimizeView({ findings, costRate, projects, label, width, healthScore,
           <Text dimColor>Showing {start + 1}–{end} of {total} · j/k to scroll</Text>
         )}
       </Box>
-      {visible.map((f, i) => <FindingPanel key={start + i} index={start + i + 1} finding={f} costRate={costRate} width={width} />)}
-      <Box paddingX={1} width={width}><Text dimColor>Token estimates are approximate.</Text></Box>
+      {visible.map((f, i) => {
+        // Findings arrive class-sorted, so a header goes in wherever the class
+        // changes (including the top of the window after paging).
+        const cls = findingClass(f)
+        const previous: FindingClass | null = i > 0 ? findingClass(visible[i - 1]!) : null
+        return (
+          <Fragment key={start + i}>
+            {cls !== previous && <Box paddingX={1} width={width}><Text bold color={ORANGE} wrap="truncate-end">{classHeaderLine(cls, totals[cls], costRate)}</Text></Box>}
+            <FindingPanel index={start + i + 1} finding={f} costRate={costRate} width={width} />
+          </Fragment>
+        )
+      })}
+      {appliedFixes.length > 0 && (
+        <Box flexDirection="column" paddingX={1} width={width}>
+          <Text bold color={ORANGE} wrap="truncate-end">Applied fixes</Text>
+          {appliedFixes.map(fix => (
+            <Text key={fix.id} color={APPLIED_FIX_COLORS[fix.verdict]} wrap="truncate-end">
+              {appliedFixGlyph(fix)} {formatAppliedFix(fix)}
+            </Text>
+          ))}
+        </Box>
+      )}
     </Box>
   )
 }
@@ -1278,7 +1478,7 @@ function ScrollableViewport({ children, width, lineScroll = true }: { children: 
   )
 }
 
-export function InteractiveDashboard({ initialProjects, initialDailyHistoryProjects, initialPeriod, initialProvider, initialPlanUsages, initialDurable, refreshSeconds, projectFilter, excludeFilter, customRange, customRangeLabel, initialDay, windowColumns }: {
+export function InteractiveDashboard({ initialProjects, initialDailyHistoryProjects, initialPeriod, initialProvider, initialPlanUsages, initialDurable, refreshSeconds, projectFilter, excludeFilter, customRange, customRangeLabel, initialDay, windowColumns, initialIndexPendingFiles }: {
   initialProjects: ProjectSummary[]
   initialDailyHistoryProjects?: ProjectSummary[]
   initialPeriod: Period
@@ -1292,6 +1492,9 @@ export function InteractiveDashboard({ initialProjects, initialDailyHistoryProje
   customRangeLabel?: string
   initialDay?: string
   windowColumns: number
+  /// Files the cold first paint deferred (#1107). Non-zero means the numbers on
+  /// screen cover only what is indexed so far, and a background fill is owed.
+  initialIndexPendingFiles?: number
 }) {
   const { exit } = useApp()
   const [period, setPeriod] = useState<Period>(initialPeriod)
@@ -1302,6 +1505,7 @@ export function InteractiveDashboard({ initialProjects, initialDailyHistoryProje
   const [detectedProviders, setDetectedProviders] = useState<string[]>([])
   const [view, setView] = useState<View>('dashboard')
   const [optimizeResult, setOptimizeResult] = useState<OptimizeResult | null>(null)
+  const [appliedFixes, setAppliedFixes] = useState<AppliedFix[]>([])
   const [optimizeLoading, setOptimizeLoading] = useState(false)
   const [projectBudgets, setProjectBudgets] = useState<Map<string, ContextBudget>>(new Map())
   const [planUsages, setPlanUsages] = useState<PlanUsage[]>(initialPlanUsages ?? [])
@@ -1315,6 +1519,9 @@ export function InteractiveDashboard({ initialProjects, initialDailyHistoryProje
   // Which coaching note the footer shows; advanced on a slow interval so the
   // whole set rotates through without demanding attention.
   const [noteTick, setNoteTick] = useState(0)
+  const indexPendingFiles = initialIndexPendingFiles ?? 0
+  const [indexing, setIndexing] = useState(indexPendingFiles > 0)
+  const [indexedFiles, setIndexedFiles] = useState(0)
   const isDayMode = dayDate != null
   const isCustomRange = customRange != null && !isDayMode
   const scrollableDailyHistory = !isCustomRange && !isDayMode
@@ -1460,14 +1667,20 @@ export function InteractiveDashboard({ initialProjects, initialDailyHistoryProje
     const generation = reloadGenerationRef.current
     setOptimizeLoading(true)
     try {
-      const result = await scanAndDetect(projects, currentRange())
+      const result = await scanAndDetect(projects, currentRange(), activeProvider)
       if (reloadGenerationRef.current === generation) setOptimizeResult(result)
+      // Best effort: a bad journal never keeps the findings off screen.
+      try {
+        const { computeActReport } = await import('./act/report.js')
+        const applied = await computeActReport()
+        if (reloadGenerationRef.current === generation) setAppliedFixes(applied.appliedFixes)
+      } catch { /* the applied section is optional */ }
     } catch (error) {
       console.error(error)
     } finally {
       if (reloadGenerationRef.current === generation) setOptimizeLoading(false)
     }
-  }, [optimizeAvailable, projects, currentRange, optimizeLoading, optimizeResult])
+  }, [optimizeAvailable, projects, currentRange, optimizeLoading, optimizeResult, activeProvider])
 
   useEffect(() => {
     const refreshIntervalMs = getRefreshIntervalMs(refreshSeconds ?? 0)
@@ -1477,6 +1690,23 @@ export function InteractiveDashboard({ initialProjects, initialDailyHistoryProje
     const id = setInterval(() => { void reloadData(period, activeProvider, dayDate, true) }, refreshIntervalMs)
     return () => clearInterval(id)
   }, [refreshSeconds, period, activeProvider, dayDate, reloadData, view])
+
+  // Background fill for the progressive cold start. The first paint deliberately
+  // skipped every file too old to show in the selected period; this is the pass
+  // that indexes them, and it is an ordinary unscoped reload, so what it writes
+  // to the caches — and what it puts back on screen — is exactly what a full
+  // cold parse would have produced. Mount-only: one fill per launch.
+  useEffect(() => {
+    if (indexPendingFiles === 0) return
+    const parsedBefore = filesParsedFromSourceCount()
+    const id = setInterval(() => setIndexedFiles(filesParsedFromSourceCount() - parsedBefore), INDEX_PROGRESS_TICK_MS)
+    void reloadData(initialPeriod, initialProvider, initialDay ?? null, true).finally(() => {
+      clearInterval(id)
+      setIndexing(false)
+    })
+    return () => clearInterval(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const switchPeriod = useCallback((np: Period) => {
     if (np === period && !dayDate) return
@@ -1604,6 +1834,7 @@ export function InteractiveDashboard({ initialProjects, initialDailyHistoryProje
         {!isCustomRange && !isDayMode && <PeriodTabs active={period} providerName={activeProvider} showProvider={view !== 'compare' && multipleProviders} />}
         {isDayMode && <DayBanner label={headerLabel} width={dashWidth} />}
         {isCustomRange && <CustomRangeBanner label={headerLabel} width={dashWidth} />}
+        {indexing && <IndexingBanner width={dashWidth} done={indexedFiles} total={indexPendingFiles} />}
         {view === 'compare'
           ? <Box flexDirection="column" paddingX={2} paddingY={1}>
               <Box flexDirection="column" borderStyle="round" borderColor={ORANGE} paddingX={1}>
@@ -1623,10 +1854,11 @@ export function InteractiveDashboard({ initialProjects, initialDailyHistoryProje
         {!isCustomRange && !isDayMode && <PeriodTabs active={period} providerName={activeProvider} showProvider={multipleProviders && view !== 'compare'} />}
         {isDayMode && <DayBanner label={headerLabel} width={dashWidth} />}
         {isCustomRange && <CustomRangeBanner label={headerLabel} width={dashWidth} />}
+        {indexing && <IndexingBanner width={dashWidth} done={indexedFiles} total={indexPendingFiles} />}
         {view === 'compare'
           ? <CompareView projects={projects} onBack={() => setView('dashboard')} />
           : view === 'optimize' && optimizeResult
-            ? <OptimizeView findings={optimizeResult.findings} costRate={optimizeResult.costRate} projects={projects} label={headerLabel} width={dashWidth} healthScore={optimizeResult.healthScore} healthGrade={optimizeResult.healthGrade} cursor={findingsCursor} />
+            ? <OptimizeView findings={optimizeResult.findings} costRate={optimizeResult.costRate} projects={projects} label={headerLabel} width={dashWidth} healthScore={optimizeResult.healthScore} healthGrade={optimizeResult.healthGrade} cursor={findingsCursor} appliedFixes={appliedFixes} />
             : <DashboardContent projects={projects} period={period} columns={columns} maxContentWidth={maxContentWidth} activeProvider={activeProvider} budgets={projectBudgets} planUsages={planUsages} label={headerLabel} dayMode={isDayMode} dailyHistoryProjects={dailyHistoryProjects} dailyHistoryPageSize={dailyHistoryPageSize} scrollableDailyHistory={scrollableDailyHistory} dailyHistoryCursor={Math.min(dailyHistoryCursor, dailyHistoryMaxCursor)} durable={durable} />}
         {coachingNote && (
           <Box width={dashWidth} paddingX={1}>
@@ -1645,6 +1877,20 @@ export function InteractiveDashboard({ initialProjects, initialDailyHistoryProje
     >
       {content}
     </ScrollableViewport>
+  )
+}
+
+/// Honest partial state while the background fill runs: the panels below show
+/// only what is indexed so far, and every period the fill has not reached yet
+/// (month, 6 months, lifetime) reads short until it lands.
+function IndexingBanner({ width, done, total }: { width: number; done: number; total: number }) {
+  return (
+    <Box width={width} paddingX={1}>
+      <Text wrap="truncate-end">
+        <Text color={ORANGE} bold>indexing </Text>
+        <Text dimColor>history · {Math.min(done, total)}/{total} files · totals below cover what is indexed so far</Text>
+      </Text>
+    </Box>
   )
 }
 
@@ -1677,7 +1923,57 @@ function StaticDashboard({ projects, period, activeProvider, planUsages, label, 
   )
 }
 
-export async function renderDashboard(period: Period = 'week', provider: string = 'all', refreshSeconds?: number, projectFilter?: string[], excludeFilter?: string[], customRange?: DateRange | null, customRangeLabel?: string, initialDay?: string): Promise<void> {
+/// The initial paint's data, assembled under one declared parse scope.
+///
+/// The scan parse, the plan window and the durable headline each ran the whole
+/// pipeline: three ranges that often share a start and differ only in where
+/// they end (end-of-day vs each caller's own `new Date()`), which the exact-key
+/// memo cannot match. Declaring the widest of them lets `withSinglePassParse`
+/// serve the rest by slicing it — but only the ones that are a pure narrowing,
+/// so a range that genuinely needs its own file set (a plan window starting
+/// before the scan range, a past `--day`) still parses on its own.
+export async function assembleDashboardData(
+  period: Period,
+  provider: string,
+  projectFilter: string[] | undefined,
+  excludeFilter: string[] | undefined,
+  customRange: DateRange | null | undefined,
+  initialDay: string | null,
+  scrollableDailyHistory: boolean,
+  autoFallback = false,
+): Promise<{ period: Period; scannedProjects: ProjectSummary[]; filteredProjects: ProjectSummary[]; planUsages: PlanUsage[]; initialDurable: DurableOverview }> {
+  const range = getDashboardScanRange(period, customRange, initialDay, scrollableDailyHistory)
+  // With the fallback armed the scope must cover the period it can land on too,
+  // so declare the wider of the two durable ranges.
+  const durableRange = getDurableRange(autoFallback ? AUTO_FALLBACK_PERIOD : period, customRange, initialDay)
+  const superset: DateRange = {
+    start: new Date(Math.min(range.start.getTime(), durableRange.start.getTime())),
+    end: new Date(Math.max(range.end.getTime(), durableRange.end.getTime())),
+  }
+  return withSinglePassParse(superset, async () => {
+    const scannedProjects = filterProjectsByName(await parseAllSessions(range, provider), projectFilter, excludeFilter)
+    // #1111: the today-scoped slice IS the probe for the unset default — it
+    // comes out of the parse that had to happen anyway, so an empty today costs
+    // a slice, not a second pass. Sessions rather than projects: a project can
+    // survive the slice on subagent anchors alone, which carry no in-range
+    // spend and are not a day worth opening on.
+    const opened = autoFallback && !selectDashboardPeriodProjects(scannedProjects, period, scrollableDailyHistory).some(p => p.sessions.length > 0)
+      ? AUTO_FALLBACK_PERIOD
+      : period
+    const filteredProjects = selectDashboardPeriodProjects(scannedProjects, opened, scrollableDailyHistory)
+    const planUsages = await getPlanUsages()
+    // Durable headline totals for the initial paint (carry-forward cache + today),
+    // matching the menubar/report. The interactive tree recomputes this on every
+    // period/provider/refresh change; the static one-shot render uses just this.
+    const initialDurable = await computeDurableOverview(opened, provider, projectFilter, excludeFilter, customRange, initialDay)
+    return { period: opened, scannedProjects, filteredProjects, planUsages, initialDurable }
+  })
+}
+
+/// Where the unset interactive default lands when today has no sessions yet (#1111).
+export const AUTO_FALLBACK_PERIOD: Period = 'week'
+
+export async function renderDashboard(period: Period = 'week', provider: string = 'all', refreshSeconds?: number, projectFilter?: string[], excludeFilter?: string[], customRange?: DateRange | null, customRangeLabel?: string, initialDay?: string, autoPeriod = false): Promise<void> {
   // Interactive Ink UI: it renders to the same terminal and has its own in-frame
   // loading state, so the CLI scan-progress line must stay silent for its whole
   // lifetime (initial scan and every enabled auto-refresh, including the
@@ -1688,36 +1984,48 @@ export async function renderDashboard(period: Period = 'week', provider: string 
   const isTTY = Boolean(process.stdin.isTTY && process.stdout.isTTY)
   const scrollableDailyHistory = isTTY && dayRange == null && customRange == null
   const range = getDashboardScanRange(period, customRange, initialDay ?? null, scrollableDailyHistory)
-  const scannedProjects = filterProjectsByName(await parseAllSessions(range, provider), projectFilter, excludeFilter)
-  const filteredProjects = selectDashboardPeriodProjects(scannedProjects, period, scrollableDailyHistory)
-  const planUsages = await getPlanUsages()
-  // Durable headline totals for the initial paint (carry-forward cache + today),
-  // matching the menubar/report. The interactive tree recomputes this on every
-  // period/provider/refresh change; the static one-shot render uses just this.
-  const initialDurable = await computeDurableOverview(period, provider, projectFilter, excludeFilter, customRange, initialDay ?? null)
+  // Progressive cold start (#1107): the first paint of the standard dated view
+  // only needs the files that can hold data the selected period displays, so on
+  // a cold cache it parses those first and hands the rest to a background fill
+  // once the dashboard is on screen. Interactive only — every one-shot output
+  // (json/csv/markdown, report, sessions, the app and menubar payloads) keeps
+  // the full parse and can never return a partial total.
+  const progressive = isTTY && dayRange == null && customRange == null && await isColdCacheOnDisk()
+  // #1111: with no explicit period the interactive dashboard opens on Today and
+  // falls back to 7 days only when today holds nothing yet. Explicit -p/--day/
+  // --from/--to and the non-interactive render keep the 7-day default.
+  const auto = autoPeriod && isTTY && dayRange == null && customRange == null
+  const openPeriod: Period = auto ? 'today' : period
+  const runPaint = async (p: Period, fallback: boolean) => {
+    const assemble = () =>
+      assembleDashboardData(p, provider, projectFilter, excludeFilter, customRange, initialDay ?? null, scrollableDailyHistory, fallback)
+    return progressive
+      ? await withColdFirstPaintFloor(getPeriodRange(p).start, assemble)
+      : { result: await assemble(), deferredFiles: 0 }
+  }
+  let paint = await runPaint(openPeriod, auto)
+  // A cold first paint is floored to the files its period needs, so a fallback
+  // decided under the Today floor would paint 7 days off today's files alone.
+  // Repaint it on the 7-day floor instead — pass one's files are in the cache
+  // it just wrote, so they are served rather than parsed again.
+  if (progressive && paint.result.period !== openPeriod) paint = await runPaint(paint.result.period, false)
+  if (process.env['CODEBURN_VERBOSE'] === '1') {
+    process.stderr.write(`codeburn: progressive cold start ${progressive ? 'on' : 'off'}, ${paint.deferredFiles} files deferred to the background fill\n`)
+  }
+  const { period: opened, scannedProjects, filteredProjects, planUsages, initialDurable } = paint.result
   const label = initialDay ? formatDayRangeLabel(initialDay) : customRangeLabel
   patchStdoutForWindows()
   if (isTTY) {
-    let windowColumns = process.stdout.columns
-    const dashboard = () => (
-      <InteractiveDashboard initialProjects={filteredProjects} initialDailyHistoryProjects={scrollableDailyHistory ? scannedProjects : undefined} initialPeriod={period} initialProvider={provider} initialPlanUsages={planUsages} initialDurable={initialDurable} refreshSeconds={refreshSeconds} projectFilter={projectFilter} excludeFilter={excludeFilter} customRange={customRange} customRangeLabel={customRangeLabel} initialDay={initialDay} windowColumns={windowColumns} />
-    )
-    const app = render(
-      dashboard(),
-      INTERACTIVE_RENDER_OPTIONS,
-    )
-    const resize = () => {
-      windowColumns = process.stdout.columns
-      app.rerender(dashboard())
-    }
-    process.stdout.prependListener('resize', resize)
+    const app = renderDebouncedInteractive(process.stdout, ({ columns }) => (
+      <InteractiveDashboard initialProjects={filteredProjects} initialDailyHistoryProjects={scrollableDailyHistory ? scannedProjects : undefined} initialPeriod={opened} initialProvider={provider} initialPlanUsages={planUsages} initialDurable={initialDurable} refreshSeconds={refreshSeconds} projectFilter={projectFilter} excludeFilter={excludeFilter} customRange={customRange} customRangeLabel={customRangeLabel} initialDay={initialDay} windowColumns={columns} initialIndexPendingFiles={paint.deferredFiles} />
+    ))
     try {
       await app.waitUntilExit()
     } finally {
-      process.stdout.off('resize', resize)
+      app.dispose()
     }
   } else {
-    const { unmount } = render(<StaticDashboard projects={filteredProjects} period={period} activeProvider={provider} planUsages={planUsages} label={label} dayMode={initialDay != null} durable={initialDurable} />, { patchConsole: false })
+    const { unmount } = render(<StaticDashboard projects={filteredProjects} period={opened} activeProvider={provider} planUsages={planUsages} label={label} dayMode={initialDay != null} durable={initialDurable} />, { patchConsole: false })
     // Non-interactive one-shot output: ink schedules the frame through a
     // throttled render, so yield a tick to let it flush to stdout before
     // unmounting. Unmounting synchronously can race the flush and drop output.

@@ -156,6 +156,17 @@ export type ParsedApiCall = {
   activeDurationMs?: number
   activeGeneratedTokens?: number
   toolWaitMs?: number
+  /// Supplementary accounting: this call's tokens/cost are real but the call is
+  /// not a distinct behavioral request (copilot shutdown rollups and store rows
+  /// that pair with an already-counted per-turn call; Hermes observation-time
+  /// deltas). Aggregates keep its tokens/cost but skip it in apiCalls /
+  /// model-call / turn counts. Hermes deltas persist the flag on CachedCall;
+  /// Copilot remains serve-time / never cached.
+  supplementaryAccounting?: boolean
+  /// Copilot session-store `total_nano_aiu`. 1e9 nano-AIU = 1 credit = $0.01.
+  /// Threaded from CachedCall / ParsedProviderCall so plan math can sum credits.
+  /// Absent on older stores and on JSONL / shutdown-rollup siblings.
+  nanoAiu?: number
 }
 
 export type ToolCall = {
@@ -205,6 +216,11 @@ export type SessionSummary = {
   /// correlations performed after all saved sessions have been parsed.
   prAttributionSource?: 'transcript' | 'explicit-reference' | 'working-directory' | 'launcher-prompt'
   source?: SessionSourceMetadata
+  /// Claude Code only: true when this record is a subagent (sidechain)
+  /// transcript rather than a user-started parent session. Sidechain spend is
+  /// real and remains in every cost/token/call aggregate; consumers that reason
+  /// about human session populations may exclude it explicitly.
+  isSidechain?: boolean
   // Claude Code only: agent type of a subagent transcript session
   // (`workflow-subagent`, `Explore`, `general-purpose`, …); undefined for
   // ordinary sessions. Drives the Claude-scoped agent-type breakdown.

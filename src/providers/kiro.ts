@@ -5,10 +5,11 @@ import { basename, dirname, extname, join } from 'path'
 import { homedir } from 'os'
 
 import { readSessionFile } from '../fs-utils.js'
+import { flatSlice, flatString } from '../content-utils.js'
 import { calculateCost } from '../models.js'
 import { estimateTokensFromChars } from '../token-estimate.js'
 import type { ToolCall } from '../types.js'
-import type { Provider, SessionSource, SessionParser, ParsedProviderCall } from './types.js'
+import type { ProbeRoot, Provider, SessionSource, SessionParser, ParsedProviderCall } from './types.js'
 
 // Kiro bills in credits: individual plans are $20/mo for 1,000 credits and
 // overage is billed at $0.04 per additional credit. We price credits at the
@@ -98,7 +99,10 @@ function extractToolNames(content: string): string[] {
   let match
   while ((match = regex.exec(content)) !== null) {
     const name = match[1]!.trim()
-    tools.push(toolNameMap[name] ?? name)
+    // flatString: regex match groups are V8 SlicedStrings that retain the
+    // ENTIRE subject string — storing them in the session cache would pin
+    // every scanned assistant-content buffer. Mapped names are flat literals.
+    tools.push(toolNameMap[name] ?? flatString(name))
   }
   return tools
 }
@@ -217,7 +221,7 @@ function parseChatFile(data: KiroChatFile, sessionId: string, project: string, s
     if (msg.role === 'human') {
       if (msg.content.startsWith('<identity>')) continue
       inputChars += msg.content.length
-      pendingUserMessage = msg.content.slice(0, 500)
+      pendingUserMessage = flatSlice(msg.content, 500)
     }
     if (msg.role === 'bot') {
       const msgTools = extractToolNames(msg.content)
@@ -296,7 +300,7 @@ function parseModernExecution(data: KiroModernExecution, sourcePath: string, see
 
   if (directInput) {
     inputChars += directInput.length
-    pendingUserMessage = directInput.slice(0, 500)
+    pendingUserMessage = flatSlice(directInput, 500)
   }
 
   if (directOutput) {
@@ -328,7 +332,7 @@ function parseModernExecution(data: KiroModernExecution, sourcePath: string, see
         if (role === 'human' || role === 'user') {
           if (!text) continue
           inputChars += text.length
-          pendingUserMessage = text.slice(0, 500)
+          pendingUserMessage = flatSlice(text, 500)
         } else if (role === 'bot' || role === 'assistant' || role === 'ai' || role === 'model') {
           if (text) outputChars += text.length
           if (text || tools.length > 0) hasOutputActivity = true
@@ -506,6 +510,7 @@ function parseCliSession(meta: KiroCliSessionMeta, entries: KiroCliEntry[], seen
       userMessage: pendingUserMessage,
       sessionId,
       project,
+      ...(meta.cwd ? { projectPath: meta.cwd } : {}),
     })
     turnIndex++
   }
@@ -526,7 +531,7 @@ function parseCliSession(meta: KiroCliSessionMeta, entries: KiroCliEntry[], seen
         for (const item of content) {
           const rec = asRecord(item)
           if (rec && rec['kind'] === 'text' && typeof rec['data'] === 'string') {
-            pendingUserMessage = (rec['data'] as string).slice(0, 500)
+            pendingUserMessage = flatSlice(rec['data'] as string, 500)
             inputChars += (rec['data'] as string).length
           }
         }
@@ -605,7 +610,7 @@ async function parseWorkspaceSession(record: Record<string, unknown>, source: Se
     const text = extractText(msg['content'])
     if (role === 'user' && text) {
       inputChars += text.length
-      pendingUserMessage = text.slice(0, 500)
+      pendingUserMessage = flatSlice(text, 500)
     } else if (role === 'assistant' && !execBacked && text && text !== 'On it.') {
       // An item carrying an executionId is execution-backed: its content is
       // counted from the execution file, so counting it here would double-count.
@@ -662,6 +667,9 @@ async function parseWorkspaceSession(record: Record<string, unknown>, source: Se
     deduplicationKey: dedupKey,
     userMessage: pendingUserMessage,
     sessionId,
+    ...(typeof record['workspaceDirectory'] === 'string' && record['workspaceDirectory']
+      ? { projectPath: record['workspaceDirectory'] as string }
+      : {}),
   })
 
   return results
@@ -774,6 +782,7 @@ async function parseV2Session(source: SessionSource, seenKeys: Set<string>): Pro
           userMessage: turnUserMessage,
           sessionId,
           project: source.project,
+          ...(meta.workspacePaths?.[0] ? { projectPath: meta.workspacePaths[0] } : {}),
         })
       }
     }
@@ -794,7 +803,7 @@ async function parseV2Session(source: SessionSource, seenKeys: Set<string>): Pro
       // for the upcoming turn_start.
       if (inTurn) flushTurn()
       const text = typeof payload['content'] === 'string' ? payload['content'] as string : extractText(payload['content'])
-      pendingUserMessage = text.slice(0, 500)
+      pendingUserMessage = flatSlice(text, 500)
       pendingUserChars = text.length
     } else if (type === 'turn_start') {
       if (inTurn) flushTurn()
@@ -916,7 +925,10 @@ function createParser(source: SessionSource, seenKeys: Set<string>): SessionPars
 
 // --- Discovery ---
 
-function getKiroAgentDir(override?: string): string[] {
+// Pre-filter candidate list shared by probeRoots and discovery. Must not
+// existsSync-filter: Linux discovery still trims in getKiroAgentDir, but
+// doctor has to report missing defaults. Empty / blank override is unset.
+export function getKiroAgentDirCandidates(override?: string): string[] {
   if (override) return [override]
   if (process.platform === 'darwin') {
     return [join(homedir(), 'Library', 'Application Support', 'Kiro', 'User', 'globalStorage', 'kiro.kiroagent')]
@@ -924,17 +936,21 @@ function getKiroAgentDir(override?: string): string[] {
   if (process.platform === 'win32') {
     return [join(homedir(), 'AppData', 'Roaming', 'Kiro', 'User', 'globalStorage', 'kiro.kiroagent')]
   }
+  return [
+    join(homedir(), '.kiro-server', 'data', 'User', 'globalStorage', 'kiro.kiroagent'),
+    join(homedir(), '.config', 'Kiro', 'User', 'globalStorage', 'kiro.kiroagent'),
+  ]
+}
+
+function getKiroAgentDir(override?: string): string[] {
+  const candidates = getKiroAgentDirCandidates(override)
+  if (override || process.platform !== 'linux') return candidates
   // On Linux, scan both ~/.kiro-server/data/... (remote dev boxes) and
   // ~/.config/Kiro/... (local installs). Both can have data simultaneously
   // if the user switches between local and remote, or if .kiro-server exists
   // but is stale while .config/Kiro has current sessions.
-  const paths: string[] = []
-  const kiroServer = join(homedir(), '.kiro-server', 'data', 'User', 'globalStorage', 'kiro.kiroagent')
-  const kiroConfig = join(homedir(), '.config', 'Kiro', 'User', 'globalStorage', 'kiro.kiroagent')
-  if (existsSync(kiroServer)) paths.push(kiroServer)
-  if (existsSync(kiroConfig)) paths.push(kiroConfig)
-  // Fallback to config path if neither exists (will just find nothing)
-  return paths.length > 0 ? paths : [kiroConfig]
+  const existing = candidates.filter(p => existsSync(p))
+  return existing.length > 0 ? existing : [candidates[candidates.length - 1]!]
 }
 
 function getKiroWorkspaceStorageDir(override?: string): string {
@@ -977,26 +993,29 @@ async function resolveWorkspaceProject(agentDir: string, workspaceStorageDir: st
   return workspaceHash
 }
 
-async function discoverSessions(agentDir: string, workspaceStorageDir: string, cliSessionsDir: string): Promise<SessionSource[]> {
+async function discoverSessions(agentDir: string, workspaceStorageDir: string, cliSessionsDir: string | undefined): Promise<SessionSource[]> {
   const sources: SessionSource[] = []
 
   // --- Kiro CLI sessions (~/.kiro/sessions/cli/) ---
-  try {
-    const cliEntries = await readdir(cliSessionsDir, { withFileTypes: true })
-    for (const entry of cliEntries) {
-      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
-      const jsonlPath = join(cliSessionsDir, entry.name)
-      // Derive project from companion .json
-      const metaPath = jsonlPath.replace(/\.jsonl$/, '.json')
-      let project = 'kiro-cli'
-      try {
-        const raw = await readFile(metaPath, 'utf-8')
-        const meta = JSON.parse(raw) as { cwd?: string }
-        if (meta.cwd) project = basename(meta.cwd)
-      } catch {}
-      sources.push({ path: jsonlPath, project, provider: 'kiro' })
-    }
-  } catch {}
+  // Empty CLI is skipped (do not readdir '' or '.'). Same skip in probeRoots.
+  if (cliSessionsDir) {
+    try {
+      const cliEntries = await readdir(cliSessionsDir, { withFileTypes: true })
+      for (const entry of cliEntries) {
+        if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
+        const jsonlPath = join(cliSessionsDir, entry.name)
+        // Derive project from companion .json
+        const metaPath = jsonlPath.replace(/\.jsonl$/, '.json')
+        let project = 'kiro-cli'
+        try {
+          const raw = await readFile(metaPath, 'utf-8')
+          const meta = JSON.parse(raw) as { cwd?: string }
+          if (meta.cwd) project = basename(meta.cwd)
+        } catch {}
+        sources.push({ path: jsonlPath, project, provider: 'kiro' })
+      }
+    } catch {}
+  }
 
   // --- Kiro IDE sessions ---
   let workspaceDirs: string[]
@@ -1114,18 +1133,24 @@ async function discoverV2Sessions(sessionsRoot: string): Promise<SessionSource[]
 }
 
 export function createKiroProvider(agentDirOverride?: string, workspaceStorageDirOverride?: string, cliSessionsDirOverride?: string, v2SessionsRootOverride?: string): Provider {
+  const agentCandidates = getKiroAgentDirCandidates(agentDirOverride)
   const agentDirs = getKiroAgentDir(agentDirOverride)
   const wsDir = getKiroWorkspaceStorageDir(workspaceStorageDirOverride)
-  // When overrides are provided (tests), don't scan real CLI sessions unless explicitly given
-  const cliDir = cliSessionsDirOverride ?? (agentDirOverride ? join(agentDirOverride, '..', 'cli-sessions') : join(process.env['KIRO_HOME'] || join(homedir(), '.kiro'), 'sessions', 'cli'))
+  const defaultCliDir = join(process.env['KIRO_HOME'] || join(homedir(), '.kiro'), 'sessions', 'cli')
+  // Empty CLI is skipped (do not report '' or '.'). Same skip in discoverSessions.
+  const cliDir = cliSessionsDirOverride === ''
+    ? undefined
+    : cliSessionsDirOverride ?? (agentDirOverride ? join(agentDirOverride, '..', 'cli-sessions') : defaultCliDir)
   // v2 IDE sessions live under ~/.kiro/sessions/<hash>/sess_*/, a sibling of the
-  // CLI store (.../sessions/cli). Derive the root from cliDir ONLY when cliDir was
-  // itself explicit (default path or cliSessionsDirOverride). When only
-  // agentDirOverride is set (tests), the derived cliDir parent would point at an
-  // arbitrary directory (e.g. the system tmpdir) — scan nothing in that case.
-  const v2Root = v2SessionsRootOverride ??
-    (cliSessionsDirOverride ? dirname(cliSessionsDirOverride) :
-      agentDirOverride ? undefined : dirname(cliDir))
+  // CLI store (.../sessions/cli). Derive the root from an explicit CLI override
+  // or the default CLI parent. Empty CLI does not drop default v2; empty v2
+  // is skipped on its own. When only agentDirOverride is set (tests), do not
+  // derive v2 from the test tmpdir.
+  const v2Root = v2SessionsRootOverride === ''
+    ? undefined
+    : v2SessionsRootOverride ??
+      (cliSessionsDirOverride ? dirname(cliSessionsDirOverride) :
+        agentDirOverride ? undefined : dirname(defaultCliDir))
 
   return {
     name: 'kiro',
@@ -1142,6 +1167,16 @@ export function createKiroProvider(agentDirOverride?: string, workspaceStorageDi
     toolDisplayName(rawTool: string): string {
       if (rawTool.startsWith('mcp__')) return rawTool
       return toolNameMap[rawTool] ?? rawTool
+    },
+
+    async probeRoots(): Promise<ProbeRoot[]> {
+      const roots: ProbeRoot[] = [
+        ...agentCandidates.map(path => ({ path, label: 'agent' })),
+        { path: wsDir, label: 'workspace' },
+      ]
+      if (cliDir) roots.push({ path: cliDir, label: 'cli' })
+      if (v2Root) roots.push({ path: v2Root, label: 'v2' })
+      return roots
     },
 
     async discoverSessions(): Promise<SessionSource[]> {
